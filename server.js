@@ -229,6 +229,8 @@ app.use((err,req,res,next)=>{
 try{
  await init();
  app.listen(Number(PORT),'0.0.0.0',()=>console.log('GATE API ready'));
-}catch{
- console.error('Startup failed. Check MongoDB access, seed files and admin configuration.');process.exit(1);
+}catch (error) {
+    console.error("Startup failed:", error.name);
+    console.error("Error message:", error.message);
+    process.exit(1);
 }
