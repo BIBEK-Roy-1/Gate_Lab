@@ -1,0 +1,234 @@
+import express from 'express';
+import helmet from 'helmet';
+import {rateLimit} from 'express-rate-limit';
+import {MongoClient} from 'mongodb';
+import {randomBytes,randomUUID,createHash,argon2,timingSafeEqual,randomInt} from 'node:crypto';
+import {promisify} from 'node:util';
+import {readFileSync} from 'node:fs';
+import {publicQuestion,grade,valid,review} from './grading.js';
+const {MONGODB_URI,ADMIN_USERNAME,ADMIN_PASSWORD,GATE_PROXY_SECRET,PORT=3000}=process.env;
+if(!MONGODB_URI||!GATE_PROXY_SECRET||GATE_PROXY_SECRET.length<32)throw Error('Missing database or proxy configuration');
+const dbClient=new MongoClient(MONGODB_URI,{serverSelectionTimeoutMS:8000});
+const db=dbClient.db(process.env.MONGODB_DB||'gate_lab');
+const users=db.collection('users'),sessions=db.collection('sessions'),bank=db.collection('questions'),papers=db.collection('papers'),tests=db.collection('tests'),progress=db.collection('progress');
+const digest=s=>createHash('sha256').update(s).digest();
+const username=s=>typeof s==='string'&&/^[A-Za-z0-9_]{3,30}$/.test(s);
+const passwordOk=p=>typeof p==='string'&&p.length>=12&&p.length<=128;
+async function hash(password,salt=randomBytes(16).toString('hex')){
+ const bytes=await promisify(argon2)('argon2id',{message:Buffer.from(password),nonce:Buffer.from(salt,'hex'),parallelism:1,tagLength:32,memory:19456,passes:2});
+ return {salt,hash:bytes.toString('hex')};
+}
+async function init(){
+ await dbClient.connect();
+ await users.createIndex({name:1},{unique:true});
+ await sessions.createIndex({expires:1},{expireAfterSeconds:0});
+ await tests.createIndex({expires:1},{expireAfterSeconds:0});
+ await progress.createIndex({user:1,id:1},{unique:true});
+ await tests.createIndex({ranked:1,score:-1,finished:1});
+ if(!await users.findOne({role:'admin'})){
+   if(!username(ADMIN_USERNAME)||!passwordOk(ADMIN_PASSWORD)||ADMIN_PASSWORD.length<16)throw Error('Configure a valid seed admin');
+   await users.insertOne({_id:randomUUID(),name:ADMIN_USERNAME.toLowerCase(),role:'admin',...await hash(ADMIN_PASSWORD)});
+ }
+ if(!await db.collection('meta').findOne({_id:'initial-import'})){
+   const seed=JSON.parse(readFileSync(new URL('./seed.json',import.meta.url)));
+   for(const [collection,records] of [[bank,seed.questions],[papers,seed.papers]]){
+     await collection.bulkWrite(records.map(r=>({updateOne:{filter:{_id:r.id},update:{$setOnInsert:r},upsert:true}})));
+   }
+   await db.collection('meta').updateOne({_id:'initial-import'},{$setOnInsert:{at:new Date()}},{upsert:true});
+ }
+}
+const app=express();
+app.disable('x-powered-by');app.use(helmet());
+const fail=(status,message)=>{throw Object.assign(Error(message),{codeHttp:status})};
+const check=ok=>{if(!ok)fail(400,'Invalid request. Check your fields.')};
+const cookie='__Host-gatelab';
+const publicUser=u=>u?{name:u.name,admin:u.role==='admin'}:null;
+// A persistent cookie is renewed on each authenticated request.
+const lifetime=400*24*3600*1000;
+const cookieOptions={secure:true,httpOnly:true,sameSite:'strict',path:'/',maxAge:lifetime};
+app.get('/health',(_,res)=>res.json({ok:true}));
+app.use('/api',async(req,res,next)=>{
+ res.set('Cache-Control','no-store');
+ if(!timingSafeEqual(digest(req.get('x-gate-proxy')||''),digest(GATE_PROXY_SECRET)))fail(403,'Forbidden');
+ const token=req.headers.cookie?.match(/(?:^|;\s*)__Host-gatelab=([0-9a-f]{64})(?:;|$)/)?.[1];
+ if(token){
+  req.sid=digest(token).toString('hex');
+  const s=await sessions.findOne({_id:req.sid,$or:[{expires:{$exists:false}},{expires:{$gt:new Date()}}]});
+  if(s)req.user=await users.findOne({_id:s.user,disabled:{$ne:true}});
+  if(req.user){
+   if(s.expires)await sessions.updateOne({_id:req.sid},{$unset:{expires:1}});
+   if(req.method==='GET'&&req.path==='/boot')res.cookie(cookie,token,cookieOptions);
+  }
+ }
+ next();
+});
+app.use(express.json({limit:'128kb',strict:true}));
+const limiter=rateLimit({windowMs:900000,limit:18,keyGenerator:r=>r.get('x-gate-client')||'shared',standardHeaders:true,legacyHeaders:false,message:{error:'Too many attempts. Try again in 15 minutes.'}});
+app.post(['/api/login','/api/signup'],limiter,async(req,res)=>{
+ const {name,password}=req.body;
+ if(!username(name)||!passwordOk(password))fail(400,'Use 3–30 letters, digits or underscores and a 12–128 character password.');
+ const normalized=name.toLowerCase();
+ let u;
+ if(req.path==='/api/signup'){
+   u={_id:randomUUID(),name:normalized,role:'student',...await hash(password)};
+   await users.insertOne(u);
+ }else{
+   u=await users.findOne({name:normalized});
+   const test=await hash(password,u?.salt);
+   if(!u||u.disabled||!timingSafeEqual(Buffer.from(test.hash,'hex'),Buffer.from(u.hash,'hex')))fail(401,'Invalid username or password.');
+ }
+ if(req.sid)await sessions.deleteOne({_id:req.sid});
+ const token=randomBytes(32).toString('hex');
+ await sessions.insertOne({_id:digest(token).toString('hex'),user:u._id,createdAt:new Date()});
+ res.cookie(cookie,token,cookieOptions).json(publicUser(u));
+});
+app.post('/api/logout',async(req,res)=>{
+ if(req.sid)await sessions.deleteOne({_id:req.sid});
+ res.clearCookie(cookie,{path:'/',secure:true,httpOnly:true,sameSite:'strict'}).json({ok:true});
+});
+app.get('/api/boot',async(req,res)=>{
+ if(!req.user)return res.json({connected:true,user:null});
+ const rows=await bank.find().toArray();
+ const map=new Map(rows.map(q=>[q.id,q]));
+ const attempts=req.user?await progress.find({user:req.user._id}).sort({at:1}).toArray():[];
+ res.json({connected:true,user:publicUser(req.user),questions:rows.map(publicQuestion),papers:await papers.find({},{projection:{_id:0}}).sort({year:-1}).toArray(),
+ attempts:attempts.filter(x=>map.has(x.id)).map(x=>[x.id,x.answer,grade(map.get(x.id),x.answer)])});
+});
+const requireAccount=(req,res,next)=>{if(!req.user)fail(401,'Please sign in.');next()};
+app.get('/api/session',requireAccount,(req,res)=>res.json(publicUser(req.user)));
+app.post('/api/practice',requireAccount,async(req,res)=>{
+ const {id,answer}=req.body;check(typeof id==='string');
+ const q=await bank.findOne({_id:id});check(q);
+ if(answer===null){
+   if(req.user)await progress.deleteOne({user:req.user._id,id});
+   return res.json({ok:true});
+ }
+ check(valid(q,answer));
+ if(req.user)await progress.updateOne({user:req.user._id,id},{$set:{answer,at:new Date()}},{upsert:true});
+ res.json(grade(q,answer));
+});
+function rapid(rows){
+ const sums=[[]];
+ for(let i=rows.length-1;i>=0;i--){
+  const j=randomInt(i+1);[rows[i],rows[j]]=[rows[j],rows[i]];
+  const q=rows[i];
+  for(let n=10;n>=q.marks;n--)if(!sums[n]&&sums[n-q.marks])sums[n]=[...sums[n-q.marks],q];
+  if(sums[10])return sums[10].sort((a,b)=>Number(b.topic==='General Aptitude')-Number(a.topic==='General Aptitude'));
+ }
+ fail(409,'Not enough graded questions for a rapid test.');
+}
+const signed=(req,res,next)=>{if(!req.user)fail(401,'Please sign in again.');next()};
+app.post('/api/start',signed,async(req,res)=>{
+ const {mode,ids}=req.body;
+ check([0,1,2,3].includes(mode)&&Array.isArray(ids)&&ids.length>0&&ids.length<=300&&ids.every(id=>typeof id==='string')&&new Set(ids).size===ids.length);
+ let set;
+ if(mode===0)set=rapid(await bank.find({key:{$nin:[null,'MTA','']},marks:{$in:[1,2]}}).toArray());
+ else{
+  const rows=await bank.find({_id:{$in:ids}}).toArray();
+  set=ids.map(id=>rows.find(x=>x.id===id));
+  check(set.every(q=>q?.key));
+ }
+ const deadline=Date.now()+Math.ceil(set.reduce((s,q)=>s+q.marks,0)*1.8)*60000;
+ const test={_id:randomUUID(),user:req.user._id,set,deadline,ranked:mode===0&&req.user.role==='student',finished:null,expires:new Date(deadline+86400000)};
+ await tests.insertOne(test);
+ res.json({id:test._id,ids:set.map(q=>q.id),deadline,ranked:test.ranked});
+});
+app.post('/api/finish',requireAccount,async(req,res)=>{
+ const {id,ids,answers}=req.body;
+ check(answers&&typeof answers==='object'&&!Array.isArray(answers));
+ check(typeof id==='string');
+ if(!req.user)fail(401,'Sign in to the account that started this test.');
+ const match={_id:id,user:req.user._id};
+ const test=await tests.findOne(match);if(!test)fail(404,'Test not found.');
+ if(test.finished)return res.json(test.review);
+ check(Object.entries(answers).every(([i,v])=>/^(0|[1-9]\d*)$/.test(i)&&test.set[i]&&valid(test.set[i],v)));
+ const result=review(test.set,answers);
+ result.ranked=test.ranked&&Date.now()<=test.deadline&&Object.keys(answers).length>0;
+ const update={$set:{finished:new Date(),ranked:result.ranked,score:result.score,review:result,answers},$unset:{set:1}};
+ if(result.ranked)update.$unset.expires=1;
+ const write=await tests.updateOne({...match,finished:null},update);
+ res.json(write.modifiedCount?result:(await tests.findOne(match)).review);
+});
+app.get('/api/board',requireAccount,async(_,res)=>{
+ const rows=await tests.aggregate([
+  {$match:{ranked:true,finished:{$type:'date'}}},{$sort:{score:-1,finished:1}},
+  {$group:{_id:'$user',score:{$first:'$score'},date:{$first:'$finished'},tests:{$sum:1}}},
+  {$lookup:{from:'users',localField:'_id',foreignField:'_id',as:'account'}},{$unwind:'$account'},
+  {$match:{'account.disabled':{$ne:true},'account.role':'student'}},{$sort:{score:-1,date:1}},{$limit:100},
+  {$project:{_id:0,name:'$account.name',score:1,tests:1}}
+ ]).toArray();res.json(rows);
+});
+app.use('/api/admin',signed,(req,res,next)=>{if(req.user.role!=='admin')fail(403,'Administrator access required.');next()});
+const str=(v,max=100)=>typeof v==='string'&&v.trim().length>0&&v.length<=max;
+const int=(x,min,max)=>Number.isInteger(x)&&x>=min&&x<=max;
+const link=v=>str(v,1000)&&/^https:\/\/[a-z0-9.-]+\//i.test(v);
+app.get('/api/admin/question/:id',async(req,res)=>{
+ const q=await bank.findOne({_id:req.params.id});if(!q)fail(404,'Question not found.');res.json(q);
+});
+app.post('/api/admin/question',async(req,res)=>{
+ const {id,topic,category,year,set,number,type,marks,text,key,explanation,shortcut,discussion,video,useText}=req.body;
+ check(str(topic)&&str(category)&&str(text,20000)&&int(year,1990,2100)&&int(set,1,99)&&int(number,1,9999));
+ check(['MCQ','NAT','MSQ','Practice'].includes(type));
+ check([explanation,shortcut].every(s=>typeof s==='string'&&s.length<=10000)&&(!discussion||link(discussion))&&(!video||typeof video==='string'&&/^[\w-]{11}$/.test(video)));
+ if(type!=='Practice'){
+  check([1,2].includes(marks)&&str(key,150));
+  if(key!=='MTA')check(key.split(' | ').every(a=>{
+    if(type!=='NAT')return valid({type},a);
+    const r=a.split(' to ');return r.length<=2&&r.every(n=>valid({type},n))&&Number(r[0])<=Number(r.at(-1));
+  }));
+ }
+ const q={topic:topic.trim(),category:category.trim(),year,set,number,type,text,explanation,shortcut,discussion,video,
+ marks:type==='Practice'?null:marks,key:type==='Practice'?null:key,filterType:type==='Practice'?'Written response':type};
+ if(id){
+   check(str(id));if(useText)q.images=[];
+   check((await bank.updateOne({_id:id},{$set:q})).matchedCount);
+ }else{
+   q.id=randomUUID();await bank.insertOne({...q,_id:q.id,images:[]});
+ }
+ res.json({ok:true});
+});
+app.post('/api/admin/reclassify',async(req,res)=>{
+ const {topic,category,newTopic,newCategory}=req.body;
+ check(str(topic)&&str(newTopic)&&(!category||str(category)&&str(newCategory)));
+ const query={topic},changes={topic:newTopic.trim()};
+ if(category){query.category=category;changes.category=newCategory.trim()}
+ const result=await bank.updateMany(query,{$set:changes});
+ res.json({count:result.modifiedCount});
+});
+app.post('/api/admin/paper',async(req,res)=>{
+ const {id,year,set,pages,url}=req.body;
+ check(int(year,1990,2100)&&int(set,1,99)&&int(pages,1,5000)&&(link(url)||str(id)&&url===''));
+ if(id){check(str(id));check((await papers.updateOne({_id:id},{$set:{year,set,pages,url}})).matchedCount)}
+ else{const uuid=randomUUID();await papers.insertOne({_id:uuid,id:uuid,year,set,pages,url})}
+ res.json({ok:true});
+});
+app.get('/api/admin/users',async(_,res)=>res.json(await users.find({role:'student'},{projection:{name:1,disabled:1}}).toArray()));
+app.post('/api/admin/user',async(req,res)=>{
+ const {id,action}=req.body;
+ check(str(id)&&['disable','enable','reset','delete'].includes(action));
+ const query={_id:id,role:'student'};
+ check(await users.findOne(query));
+ if(action==='reset'||action==='delete')await tests.deleteMany({user:id});
+ if(action==='delete'){
+  await users.deleteOne(query);await progress.deleteMany({user:id});
+ }else if(action!=='reset')await users.updateOne(query,{$set:{disabled:action==='disable'}});
+ if(action!=='reset')await sessions.deleteMany({user:id});
+ res.json({ok:true});
+});
+app.post('/api/admin/delete',async(req,res)=>{
+ const {id,kind}=req.body;check(str(id)&&['question','paper'].includes(kind));
+ await (kind==='question'?bank:papers).deleteOne({_id:id});
+ if(kind==='question')await progress.deleteMany({id});
+ res.json({ok:true});
+});
+app.use((_,res)=>res.status(404).json({error:'Not found'}));
+app.use((err,req,res,next)=>{
+ const status=err.code===11000?409:err.codeHttp||err.status||500;
+ res.status(status).json({error:err.code===11000?'That name is unavailable.':err.codeHttp?err.message:'Unable to process the request.'});
+});
+try{
+ await init();
+ app.listen(Number(PORT),'0.0.0.0',()=>console.log('GATE API ready'));
+}catch{
+ console.error('Startup failed. Check MongoDB access, seed files and admin configuration.');process.exit(1);
+}
