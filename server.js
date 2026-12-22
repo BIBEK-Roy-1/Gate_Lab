@@ -1,3 +1,7 @@
+import {open} from 'node:fs/promises';
+let branches,sections;
+const selected=req=>req.user.branch||'CS';
+const scope=req=>({branch:selected(req)==='CS'?{$in:[null,'CS']}:selected(req)});
 import express from 'express';
 import helmet from 'helmet';
 import {rateLimit} from 'express-rate-limit';
@@ -36,6 +40,18 @@ async function init(){
    }
    await db.collection('meta').updateOne({_id:'initial-import'},{$setOnInsert:{at:new Date()}},{upsert:true});
  }
+ const extra=JSON.parse(readFileSync(new URL('./branches.json',import.meta.url)));
+ branches=extra.names;sections=extra.sections;
+ await bank.createIndex({branch:1});
+ const meta=db.collection('meta'),marker={_id:'branches-2023-26-v1'};
+ if(!await meta.findOne(marker)){
+   for(const [collection,records] of [[bank,extra.questions],[papers,extra.papers]]){
+     for(let i=0;i<records.length;i+=500){
+       await collection.bulkWrite(records.slice(i,i+500).map(r=>({updateOne:{filter:{_id:r.id},update:{$setOnInsert:r},upsert:true}})));
+     }
+   }
+   await meta.updateOne(marker,{$setOnInsert:{at:new Date()}},{upsert:true});
+ }
 }
 // Preserve one row per account and question. A retry changes the current
 // response but cannot award a second solve or erase a previous success.
@@ -58,7 +74,7 @@ async function syncTest(t){
  await tests.updateOne({_id:t._id},{$set:{synced:true},$unset:{expires:1}});
 }
 async function migrate(){
- const bankById=new Map((await bank.find().toArray()).map(q=>[q.id,q]));
+ const bankById=new Map((await bank.find({},{projection:{id:1,key:1,marks:1,type:1}}).toArray()).map(q=>[q.id,q]));
  for await(const row of progress.find({attempted:{$exists:false}})){
   const q=bankById.get(row.id);
   if(q)await progress.bulkWrite([record(row.user,row.id,row.answer,row.at,grade(q,row.answer).correct&&!publicQuestion(q).bonus)]);
@@ -90,6 +106,7 @@ app.use('/api',async(req,res,next)=>{
  }
  next();
 });
+const requireAccount=(req,res,next)=>{if(!req.user)fail(401,"Please sign in.");next()};
 app.use(express.json({limit:'128kb',strict:true}));
 const limiter=rateLimit({windowMs:900000,limit:18,keyGenerator:r=>r.get('x-gate-client')||'shared',standardHeaders:true,legacyHeaders:false,message:{error:'Too many attempts. Try again in 15 minutes.'}});
 app.post(['/api/login','/api/signup'],limiter,async(req,res)=>{
@@ -114,18 +131,47 @@ app.post('/api/logout',async(req,res)=>{
  if(req.sid)await sessions.deleteOne({_id:req.sid});
  res.clearCookie(cookie,{path:'/',secure:true,httpOnly:true,sameSite:'strict'}).json({ok:true});
 });
+app.use('/api',(req,res,next)=>{
+ if(req.user&&req.body?.activeBranch&&req.body.activeBranch!==selected(req)&&req.path!=='/logout')
+   fail(409,'Your branch changed on another device. Reload to continue.');
+ next();
+});
+app.post('/api/branch',requireAccount,async(req,res)=>{
+ const code=req.body.branch;
+ check(typeof code==='string'&&Object.hasOwn(branches,code));
+ await users.updateOne({_id:req.user._id},{$set:{branch:code}});
+ res.json({branch:code});
+});
+app.get('/api/scan/:id',requireAccount,async(req,res)=>{
+ const q=await bank.findOne({...scope(req),_id:req.params.id},{projection:{scan:1}});
+ if(!q?.scan)fail(404,'Scan unavailable.');
+ const [pack,start,size]=q.scan;
+ check([pack,start,size].every(n=>Number.isSafeInteger(n)&&n>=0)&&size<=3000000);
+ const file=await open(new URL('./scans/'+pack+'.bin',import.meta.url),'r');
+ try{
+  const buffer=Buffer.alloc(size);
+  const {bytesRead}=await file.read(buffer,0,size,start);
+  if(bytesRead!==size)fail(503,'Scan incomplete.');
+  res.json({data:buffer.toString('base64')});
+ }finally{await file.close()}
+});
 app.get('/api/boot',async(req,res)=>{
  if(!req.user)return res.json({connected:true,user:null});
- const rows=await bank.find().toArray();
+ const rows=await bank.find(scope(req)).toArray();
  const map=new Map(rows.map(q=>[q.id,q]));
  const attempts=req.user?await progress.find({user:req.user._id}).sort({at:1}).toArray():[];
- const active=await tests.findOne({user:req.user._id,finished:null,mode:{$exists:true}},{sort:{deadline:-1}});
+ const active=await tests.findOne({...scope(req),user:req.user._id,finished:null,mode:{$exists:true}},{sort:{deadline:-1}});
  const draft=active&&{id:active._id,deadline:active.deadline,ids:active.set.map(q=>q.id),mode:active.mode,title:active.title,revision:active.revision,...active.draft};
- res.json({connected:true,user:publicUser(req.user),draft,layout:req.user.layout,questions:rows.map(publicQuestion),papers:await papers.find({},{projection:{_id:0}}).sort({year:-1}).toArray(),
+ const activity=await progress.aggregate([
+   {$match:{user:req.user._id,attempted:true}},
+   {$lookup:{from:'questions',localField:'id',foreignField:'_id',as:'question',pipeline:[{$project:{branch:1,key:1}}]}},
+   {$unwind:'$question'},
+   {$group:{_id:{$ifNull:['$question.branch','CS']},attempted:{$sum:1},solved:{$sum:{$cond:[{$and:['$solved',{$ne:['$question.key','MTA']},{$ifNull:['$question.key',false]}]},1,0]}}}}
+ ]).toArray();
+ res.json({branch:selected(req),branches,sections,activity,connected:true,user:publicUser(req.user),draft,layout:req.user.layout,questions:rows.map(publicQuestion),papers:await papers.find(scope(req),{projection:{_id:0}}).sort({year:-1}).toArray(),
  solved:attempts.filter(x=>x.solved&&map.get(x.id)?.key&&map.get(x.id).key!=='MTA').map(x=>x.id),
  attempts:attempts.filter(x=>map.has(x.id)&&x.answer!=null).map(x=>[x.id,x.answer,grade(map.get(x.id),x.answer)])});
 });
-const requireAccount=(req,res,next)=>{if(!req.user)fail(401,'Please sign in.');next()};
 app.post('/api/layout',requireAccount,async(req,res)=>{
  const {view,space,accent,size,order,hidden,theme=req.user.layout?.theme||'System'}=req.body;
  check(['System','Light','Dark'].includes(theme));
@@ -140,7 +186,7 @@ app.post('/api/layout',requireAccount,async(req,res)=>{
 app.get('/api/session',requireAccount,(req,res)=>res.json(publicUser(req.user)));
 app.post('/api/practice',requireAccount,async(req,res)=>{
  const {id,answer}=req.body;check(typeof id==='string');
- const q=await bank.findOne({_id:id});check(q);
+ const q=await bank.findOne({...scope(req),_id:id});check(q);
  if(answer===null){
    await progress.bulkWrite([record(req.user._id,id,null,new Date(),false)]);
    return res.json({ok:true});
@@ -164,15 +210,15 @@ app.post('/api/start',signed,async(req,res)=>{
  const {mode,ids}=req.body;
  check([0,1,2,3].includes(mode)&&Array.isArray(ids)&&ids.length>0&&ids.length<=300&&ids.every(id=>typeof id==='string')&&new Set(ids).size===ids.length);
  let set;
- if(mode===0)set=rapid(await bank.find({key:{$nin:[null,'MTA','']},marks:{$in:[1,2]}}).toArray());
+ if(mode===0)set=rapid(await bank.find({...scope(req),key:{$nin:[null,'MTA','']},marks:{$in:[1,2]}}).toArray());
  else{
-  const rows=await bank.find({_id:{$in:ids}}).toArray();
+  const rows=await bank.find({...scope(req),_id:{$in:ids}}).toArray();
   set=ids.map(id=>rows.find(x=>x.id===id));
   check(set.every(q=>q?.key));
  }
  const deadline=Date.now()+Math.ceil(set.reduce((s,q)=>s+q.marks,0)*1.8)*60000;
- const title=['Rapid test',set[0].category,set[0].topic,'GATE '+set[0].year+' · CS Set '+set[0].set][mode];
- const test={_id:randomUUID(),user:req.user._id,set,mode,title,deadline,revision:0,finished:null,expires:new Date(deadline+86400000)};
+ const title=['Rapid test',set[0].category,set[0].topic,'GATE '+set[0].year+' · '+selected(req)+' Set '+set[0].set][mode];
+ const test={branch:selected(req),_id:randomUUID(),user:req.user._id,set,mode,title,deadline,revision:0,finished:null,expires:new Date(deadline+86400000)};
  await tests.insertOne(test);
  res.json({id:test._id,ids:set.map(q=>q.id),deadline});
 });
@@ -183,7 +229,7 @@ function validateAnswers(set,answers){
 app.post('/api/draft',signed,async(req,res)=>{
  const {id,answers,index,flags,visited,revision}=req.body;
  check(typeof id==='string'&&Number.isInteger(revision));
- const match={_id:id,user:req.user._id,finished:null,revision};
+ const match={...scope(req),_id:id,user:req.user._id,finished:null,revision};
  const t=await tests.findOne(match);
  if(t&&Date.now()>t.deadline)fail(409,'Time expired. Submitting saved answers.');
  if(!t)fail(409,'Test changed on another device. Reload to continue.');
@@ -197,7 +243,7 @@ app.post('/api/draft',signed,async(req,res)=>{
 app.post('/api/finish',signed,async(req,res)=>{
  const {id,answers,revision}=req.body;
  check(typeof id==='string');
- const match={_id:id,user:req.user._id};
+ const match={...scope(req),_id:id,user:req.user._id};
  let test=await tests.findOne(match);
  if(!test)fail(404,'Test not found.');
  if(!test.finished){
@@ -217,14 +263,14 @@ app.post('/api/finish',signed,async(req,res)=>{
  res.json({...test.review,answers:test.answers});
 });
 app.get('/api/history',signed,async(req,res)=>{
- const rows=await tests.find({user:req.user._id,finished:{$type:'date'}},{projection:{title:1,score:1,finished:1,mode:1,summary:1,'review.results.points':1,'review.results.id':1,answers:1}}).sort({finished:-1}).limit(30).toArray();
+ const rows=await tests.find({...scope(req),user:req.user._id,finished:{$type:'date'}},{projection:{title:1,score:1,finished:1,mode:1,summary:1,'review.results.points':1,'review.results.id':1,answers:1}}).sort({finished:-1}).limit(30).toArray();
  res.json(rows.map(t=>({id:t._id,title:t.title||'Past test',mode:t.mode,score:t.score,finished:t.finished,summary:t.summary,
  results:t.review.results.map((r,i)=>({...r,answered:t.answers?.[i]!==undefined}))})));
 });
-app.get('/api/board',signed,async(_,res)=>{
+app.get('/api/board',signed,async(req,res)=>{
  const rows=await progress.aggregate([
   {$match:{attempted:true}},
-  {$lookup:{from:'questions',localField:'id',foreignField:'_id',as:'q',pipeline:[{$project:{key:1}}]}},{$unwind:'$q'},
+  {$lookup:{from:'questions',localField:'id',foreignField:'_id',as:'q',pipeline:[{$match:scope(req)},{$project:{key:1}}]}},{$unwind:'$q'},
   {$group:{_id:'$user',attempted:{$sum:1},solved:{$sum:{$cond:[{$and:['$solved',{$ne:['$q.key','MTA']},{$ifNull:['$q.key',false]}]},1,0]}}}},
   {$lookup:{from:'users',localField:'_id',foreignField:'_id',as:'account'}},{$unwind:'$account'},
   {$match:{'account.disabled':{$ne:true},'account.role':'student'}},{$sort:{solved:-1,attempted:-1,'account.name':1}},{$limit:100},
@@ -236,7 +282,7 @@ const str=(v,max=100)=>typeof v==='string'&&v.trim().length>0&&v.length<=max;
 const int=(x,min,max)=>Number.isInteger(x)&&x>=min&&x<=max;
 const link=v=>str(v,1000)&&/^https:\/\/[a-z0-9.-]+\//i.test(v);
 app.get('/api/admin/question/:id',async(req,res)=>{
- const q=await bank.findOne({_id:req.params.id});if(!q)fail(404,'Question not found.');res.json(q);
+ const q=await bank.findOne({...scope(req),_id:req.params.id});if(!q)fail(404,'Question not found.');res.json(q);
 });
 app.post('/api/admin/question',async(req,res)=>{
  const {id,topic,category,year,set,number,type,marks,text,key,explanation,shortcut,discussion,video,useText}=req.body;
@@ -252,11 +298,16 @@ app.post('/api/admin/question',async(req,res)=>{
  }
  const q={topic:topic.trim(),category:category.trim(),year,set,number,type,text,explanation,shortcut,discussion,video,
  marks:type==='Practice'?null:marks,key:type==='Practice'?null:key,filterType:type==='Practice'?'Written response':type};
+ if(req.body.section!==undefined){
+   const code=req.body.section;
+   check(typeof code==='string'&&(!code||(Object.hasOwn(sections,code)&&code.startsWith(selected(req).split('-')[0]+'-'))));
+   q.section=code;
+ }
  if(id){
    check(str(id));if(useText)q.images=[];
-   check((await bank.updateOne({_id:id},{$set:q})).matchedCount);
+   check((await bank.updateOne({...scope(req),_id:id},{$set:q})).matchedCount);
  }else{
-   q.id=randomUUID();await bank.insertOne({...q,_id:q.id,images:[]});
+   q.id=randomUUID();await bank.insertOne({branch:selected(req),...q,_id:q.id,images:[]});
  }
  res.json({ok:true});
 });
@@ -265,14 +316,14 @@ app.post('/api/admin/reclassify',async(req,res)=>{
  check(str(topic)&&str(newTopic)&&(!category||str(category)&&str(newCategory)));
  const query={topic},changes={topic:newTopic.trim()};
  if(category){query.category=category;changes.category=newCategory.trim()}
- const result=await bank.updateMany(query,{$set:changes});
+ const result=await bank.updateMany({...query,...scope(req)},{$set:changes});
  res.json({count:result.modifiedCount});
 });
 app.post('/api/admin/paper',async(req,res)=>{
  const {id,year,set,pages,url}=req.body;
  check(int(year,1990,2100)&&int(set,1,99)&&int(pages,1,5000)&&(link(url)||str(id)&&url===''));
- if(id){check(str(id));check((await papers.updateOne({_id:id},{$set:{year,set,pages,url}})).matchedCount)}
- else{const uuid=randomUUID();await papers.insertOne({_id:uuid,id:uuid,year,set,pages,url})}
+ if(id){check(str(id));check((await papers.updateOne({...scope(req),_id:id},{$set:{year,set,pages,url}})).matchedCount)}
+ else{const uuid=randomUUID();await papers.insertOne({branch:selected(req),_id:uuid,id:uuid,year,set,pages,url})}
  res.json({ok:true});
 });
 app.get('/api/admin/users',async(_,res)=>res.json(await users.find({role:'student'},{projection:{name:1,disabled:1}}).toArray()));
@@ -281,7 +332,8 @@ app.post('/api/admin/user',async(req,res)=>{
  check(str(id)&&['disable','enable','reset','delete'].includes(action));
  const query={_id:id,role:'student'};
  check(await users.findOne(query));
- if(action==='reset'||action==='delete')await tests.deleteMany({user:id});
+ if(action==='reset')await tests.deleteMany({...scope(req),user:id});
+ if(action==='delete')await tests.deleteMany({user:id});
  if(action==='delete'){
   await users.deleteOne(query);await progress.deleteMany({user:id});
  }else if(action!=='reset')await users.updateOne(query,{$set:{disabled:action==='disable'}});
@@ -290,7 +342,7 @@ app.post('/api/admin/user',async(req,res)=>{
 });
 app.post('/api/admin/delete',async(req,res)=>{
  const {id,kind}=req.body;check(str(id)&&['question','paper'].includes(kind));
- await (kind==='question'?bank:papers).deleteOne({_id:id});
+ check((await (kind==='question'?bank:papers).deleteOne({...scope(req),_id:id})).deletedCount);
  if(kind==='question')await progress.deleteMany({id});
  res.json({ok:true});
 });

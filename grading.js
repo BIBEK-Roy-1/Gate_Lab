@@ -1,6 +1,6 @@
 export function publicQuestion(q){
-  const {id,topic,category,year,set,number,type,marks,paper,paperPage,images,text,filterType}=q;
-  return {id,topic,category,year,set,number,type,marks,paper,paperPage,images,text,filterType,graded:!!q.key,bonus:q.key==='MTA'};
+  const {id,topic,category,year,set,number,type,marks,paper,paperPage,section,images,text,filterType}=q;
+  return {id,topic,category,year,set,number,type,marks,paper,paperPage,section,images,text,filterType,graded:!!q.key,bonus:q.key==='MTA'};
 }
 export function valid(q,a){
   return typeof a==='string'&&a.length>0&&(

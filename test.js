@@ -47,6 +47,32 @@ try{
  await api('admin/delete',{id:'a',kind:'paper'},403);
  await api('practice',{id:'2025-1-1',answer:'A'});
  assert((await api('boot')).attempts[0][2].correct);
+ await api('branch',{branch:'BAD'},400);
+ await api('branch',{branch:'EE'});
+ await api('login',{name:'learner',password});
+ const ee=await api('boot');
+ assert.equal(ee.activity.find(x=>x._id==='CS').solved,1);
+ await api('practice',{id:ee.questions[0].id,answer:'A',activeBranch:'CS'},409);
+ assert.deepEqual(await api('board'),[]);
+ assert.equal(ee.branch,'EE');assert.equal(ee.questions.length,260);assert.equal(ee.attempts.length,0);
+ await api('practice',{id:'2025-1-1',answer:'A'},400);
+ const qid=ee.questions[0].id;
+ assert.equal(Buffer.from((await api('scan/'+qid)).data,'base64').toString('ascii',0,4),'RIFF');
+ await api('practice',{id:qid,answer:'A'});
+ await api('branch',{branch:'CS'});
+ assert.equal((await api('boot')).attempts.length,1);
+ await api('scan/'+qid,null,404);
+ await api('branch',{branch:'EE'});
+ assert.equal((await api('boot')).attempts[0][0],qid);
+ await api('branch',{branch:'CS'});
+ for(const code of Object.keys(ee.branches)){
+   await api('branch',{branch:code});
+   const state=await api('boot');
+   assert.equal(state.branch,code);
+   assert(state.papers.length>0&&state.questions.length>0);
+   if(code!=='CS')assert(state.questions.every(q=>q.id.startsWith(code+'_')&&!('key' in q)));
+ }
+ await api('branch',{branch:'CS'});
  const test=await api('start',{ids:['2025-1-1'],mode:0});
  const items=test.ids.map(id=>seed.questions.find(q=>q.id===id));
  assert.equal(items.reduce((s,q)=>s+q.marks,0),10);
@@ -85,7 +111,7 @@ try{
  await api('admin/reclassify',{topic:q.topic,newTopic:'Moved',category:q.category,newCategory:'Updated'});
  assert.equal((await api('admin/question/'+id)).category,'Updated');
  await api('admin/delete',{kind:'question',id});
- assert.equal(await db.collection('questions').countDocuments(),1999);
+ assert.equal(await db.collection('questions').countDocuments({branch:null}),1999);
  await api('logout',{});await api('admin/users',null,401);
  console.log('PASS: seed, keys, role checks, authentication, progress, scoring, expiry, retries, leaderboard and admin changes');
 }finally{
