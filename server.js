@@ -13,7 +13,7 @@ const db=dbClient.db(process.env.MONGODB_DB||'gate_lab');
 const users=db.collection('users'),sessions=db.collection('sessions'),bank=db.collection('questions'),papers=db.collection('papers'),tests=db.collection('tests'),progress=db.collection('progress');
 const digest=s=>createHash('sha256').update(s).digest();
 const username=s=>typeof s==='string'&&/^[A-Za-z0-9_]{3,30}$/.test(s);
-const passwordOk=p=>typeof p==='string'&&p.length>=12&&p.length<=128;
+const passwordOk=p=>typeof p==='string'&&p.length>=6&&p.length<=128;
 async function hash(password,salt=randomBytes(16).toString('hex')){
  const bytes=await promisify(argon2)('argon2id',{message:Buffer.from(password),nonce:Buffer.from(salt,'hex'),parallelism:1,tagLength:32,memory:19456,passes:2});
  return {salt,hash:bytes.toString('hex')};
@@ -24,7 +24,7 @@ async function init(){
  await sessions.createIndex({expires:1},{expireAfterSeconds:0});
  await tests.createIndex({expires:1},{expireAfterSeconds:0});
  await progress.createIndex({user:1,id:1},{unique:true});
- await tests.createIndex({ranked:1,score:-1,finished:1});
+ await tests.createIndex({user:1,finished:-1});
  if(!await users.findOne({role:'admin'})){
    if(!username(ADMIN_USERNAME)||!passwordOk(ADMIN_PASSWORD)||ADMIN_PASSWORD.length<16)throw Error('Configure a valid seed admin');
    await users.insertOne({_id:randomUUID(),name:ADMIN_USERNAME.toLowerCase(),role:'admin',...await hash(ADMIN_PASSWORD)});
@@ -36,6 +36,34 @@ async function init(){
    }
    await db.collection('meta').updateOne({_id:'initial-import'},{$setOnInsert:{at:new Date()}},{upsert:true});
  }
+}
+// Preserve one row per account and question. A retry changes the current
+// response but cannot award a second solve or erase a previous success.
+function record(user,id,answer,at,correct){
+ const newer={$lte:[{$ifNull:['$at',new Date(0)]},at]};
+ return {updateOne:{filter:{user,id},upsert:true,update:[{$set:{
+  at:{$cond:[newer,at,'$at']},
+  answer:{$cond:[newer,{$literal:answer},'$answer']},
+  solved:{$or:[{$eq:['$solved',true]},correct]},
+  attempted:{$or:[{$eq:['$attempted',true]},answer!==null]}
+ }}]}};
+}
+async function syncTest(t){
+ const ops=[];
+ for(const [index,answer] of Object.entries(t.answers||{})){
+  const r=t.review.results[index];
+  if(r)ops.push(record(t.user,r.id,answer,t.finished,!!r.correct&&r.key!=='MTA'));
+ }
+ if(ops.length)await progress.bulkWrite(ops);
+ await tests.updateOne({_id:t._id},{$set:{synced:true},$unset:{expires:1}});
+}
+async function migrate(){
+ const bankById=new Map((await bank.find().toArray()).map(q=>[q.id,q]));
+ for await(const row of progress.find({attempted:{$exists:false}})){
+  const q=bankById.get(row.id);
+  if(q)await progress.bulkWrite([record(row.user,row.id,row.answer,row.at,grade(q,row.answer).correct&&!publicQuestion(q).bonus)]);
+ }
+ for await(const t of tests.find({finished:{$type:'date'},synced:{$ne:true}}))await syncTest(t);
 }
 const app=express();
 app.disable('x-powered-by');app.use(helmet());
@@ -66,7 +94,7 @@ app.use(express.json({limit:'128kb',strict:true}));
 const limiter=rateLimit({windowMs:900000,limit:18,keyGenerator:r=>r.get('x-gate-client')||'shared',standardHeaders:true,legacyHeaders:false,message:{error:'Too many attempts. Try again in 15 minutes.'}});
 app.post(['/api/login','/api/signup'],limiter,async(req,res)=>{
  const {name,password}=req.body;
- if(!username(name)||!passwordOk(password))fail(400,'Use 3–30 letters, digits or underscores and a 12–128 character password.');
+ if(!username(name)||!passwordOk(password))fail(400,'Use 3–30 letters, digits or underscores and a 6–128 character password.');
  const normalized=name.toLowerCase();
  let u;
  if(req.path==='/api/signup'){
@@ -91,20 +119,34 @@ app.get('/api/boot',async(req,res)=>{
  const rows=await bank.find().toArray();
  const map=new Map(rows.map(q=>[q.id,q]));
  const attempts=req.user?await progress.find({user:req.user._id}).sort({at:1}).toArray():[];
- res.json({connected:true,user:publicUser(req.user),questions:rows.map(publicQuestion),papers:await papers.find({},{projection:{_id:0}}).sort({year:-1}).toArray(),
- attempts:attempts.filter(x=>map.has(x.id)).map(x=>[x.id,x.answer,grade(map.get(x.id),x.answer)])});
+ const active=await tests.findOne({user:req.user._id,finished:null,mode:{$exists:true}},{sort:{deadline:-1}});
+ const draft=active&&{id:active._id,deadline:active.deadline,ids:active.set.map(q=>q.id),mode:active.mode,title:active.title,revision:active.revision,...active.draft};
+ res.json({connected:true,user:publicUser(req.user),draft,layout:req.user.layout,questions:rows.map(publicQuestion),papers:await papers.find({},{projection:{_id:0}}).sort({year:-1}).toArray(),
+ solved:attempts.filter(x=>x.solved&&map.get(x.id)?.key&&map.get(x.id).key!=='MTA').map(x=>x.id),
+ attempts:attempts.filter(x=>map.has(x.id)&&x.answer!=null).map(x=>[x.id,x.answer,grade(map.get(x.id),x.answer)])});
 });
 const requireAccount=(req,res,next)=>{if(!req.user)fail(401,'Please sign in.');next()};
+app.post('/api/layout',requireAccount,async(req,res)=>{
+ const {view,space,accent,size,order,hidden,theme=req.user.layout?.theme||'System'}=req.body;
+ check(['System','Light','Dark'].includes(theme));
+ const allowed=['progress','tools','topic','mock','year'];
+ check(['Cards','List'].includes(view)&&['Comfortable','Compact'].includes(space)&&['Violet','Ocean','Forest','Berry'].includes(accent)&&['Standard','Large'].includes(size));
+ for(const values of [order,hidden])check(Array.isArray(values)&&new Set(values).size===values.length&&values.every(v=>allowed.includes(v)));
+ check(order.length===allowed.length&&hidden.length<allowed.length);
+ const layout={view,space,accent,size,order,hidden,theme};
+ await users.updateOne({_id:req.user._id},{$set:{layout}});
+ res.json({layout});
+});
 app.get('/api/session',requireAccount,(req,res)=>res.json(publicUser(req.user)));
 app.post('/api/practice',requireAccount,async(req,res)=>{
  const {id,answer}=req.body;check(typeof id==='string');
  const q=await bank.findOne({_id:id});check(q);
  if(answer===null){
-   if(req.user)await progress.deleteOne({user:req.user._id,id});
+   await progress.bulkWrite([record(req.user._id,id,null,new Date(),false)]);
    return res.json({ok:true});
  }
  check(valid(q,answer));
- if(req.user)await progress.updateOne({user:req.user._id,id},{$set:{answer,at:new Date()}},{upsert:true});
+ await progress.bulkWrite([record(req.user._id,id,answer,new Date(),grade(q,answer).correct&&q.key!=='MTA')]);
  res.json(grade(q,answer));
 });
 function rapid(rows){
@@ -129,33 +171,64 @@ app.post('/api/start',signed,async(req,res)=>{
   check(set.every(q=>q?.key));
  }
  const deadline=Date.now()+Math.ceil(set.reduce((s,q)=>s+q.marks,0)*1.8)*60000;
- const test={_id:randomUUID(),user:req.user._id,set,deadline,ranked:mode===0&&req.user.role==='student',finished:null,expires:new Date(deadline+86400000)};
+ const title=['Rapid test',set[0].category,set[0].topic,'GATE '+set[0].year+' · CS Set '+set[0].set][mode];
+ const test={_id:randomUUID(),user:req.user._id,set,mode,title,deadline,revision:0,finished:null,expires:new Date(deadline+86400000)};
  await tests.insertOne(test);
- res.json({id:test._id,ids:set.map(q=>q.id),deadline,ranked:test.ranked});
+ res.json({id:test._id,ids:set.map(q=>q.id),deadline});
 });
-app.post('/api/finish',requireAccount,async(req,res)=>{
- const {id,ids,answers}=req.body;
+function validateAnswers(set,answers){
  check(answers&&typeof answers==='object'&&!Array.isArray(answers));
- check(typeof id==='string');
- if(!req.user)fail(401,'Sign in to the account that started this test.');
- const match={_id:id,user:req.user._id};
- const test=await tests.findOne(match);if(!test)fail(404,'Test not found.');
- if(test.finished)return res.json(test.review);
- check(Object.entries(answers).every(([i,v])=>/^(0|[1-9]\d*)$/.test(i)&&test.set[i]&&valid(test.set[i],v)));
- const result=review(test.set,answers);
- result.ranked=test.ranked&&Date.now()<=test.deadline&&Object.keys(answers).length>0;
- const update={$set:{finished:new Date(),ranked:result.ranked,score:result.score,review:result,answers},$unset:{set:1}};
- if(result.ranked)update.$unset.expires=1;
- const write=await tests.updateOne({...match,finished:null},update);
- res.json(write.modifiedCount?result:(await tests.findOne(match)).review);
+ check(Object.entries(answers).every(([i,v])=>/^(0|[1-9]\d*)$/.test(i)&&set[i]&&valid(set[i],v)));
+}
+app.post('/api/draft',signed,async(req,res)=>{
+ const {id,answers,index,flags,visited,revision}=req.body;
+ check(typeof id==='string'&&Number.isInteger(revision));
+ const match={_id:id,user:req.user._id,finished:null,revision};
+ const t=await tests.findOne(match);
+ if(t&&Date.now()>t.deadline)fail(409,'Time expired. Submitting saved answers.');
+ if(!t)fail(409,'Test changed on another device. Reload to continue.');
+ validateAnswers(t.set,answers);
+ check(Number.isInteger(index)&&t.set[index]);
+ for(const obj of [flags,visited])check(obj&&typeof obj==='object'&&!Array.isArray(obj)&&Object.entries(obj).every(([k,v])=>/^\d+$/.test(k)&&t.set[k]&&typeof v==='boolean'));
+ const write=await tests.updateOne(match,{$set:{draft:{answers,index,flags,visited}},$inc:{revision:1}});
+ if(!write.modifiedCount)fail(409,'Test changed on another device. Reload to continue.');
+ res.json({revision:revision+1});
 });
-app.get('/api/board',requireAccount,async(_,res)=>{
- const rows=await tests.aggregate([
-  {$match:{ranked:true,finished:{$type:'date'}}},{$sort:{score:-1,finished:1}},
-  {$group:{_id:'$user',score:{$first:'$score'},date:{$first:'$finished'},tests:{$sum:1}}},
+app.post('/api/finish',signed,async(req,res)=>{
+ const {id,answers,revision}=req.body;
+ check(typeof id==='string');
+ const match={_id:id,user:req.user._id};
+ let test=await tests.findOne(match);
+ if(!test)fail(404,'Test not found.');
+ if(!test.finished){
+  const submitted=Date.now()>test.deadline?(test.draft?.answers||{}):answers;
+  validateAnswers(test.set,submitted);
+  const result=review(test.set,submitted);
+  const summary=test.set.map(({topic,marks,type,key})=>({topic,marks,type,bonus:key==='MTA'}));
+  if(revision!==undefined)check(Number.isInteger(revision));
+  await tests.updateOne({...match,finished:null,revision:revision??{$in:[0,null]}},{
+    $set:{finished:new Date(),score:result.score,review:result,answers:submitted,summary,flags:test.draft?.flags||{}},
+    $unset:{set:1,expires:1,draft:1}
+  });
+  test=await tests.findOne(match);
+  if(!test?.finished)fail(409,'Test changed on another device. Reload to continue.');
+ }
+ if(!test.synced)await syncTest(test);
+ res.json({...test.review,answers:test.answers});
+});
+app.get('/api/history',signed,async(req,res)=>{
+ const rows=await tests.find({user:req.user._id,finished:{$type:'date'}},{projection:{title:1,score:1,finished:1,mode:1,summary:1,'review.results.points':1,'review.results.id':1,answers:1}}).sort({finished:-1}).limit(30).toArray();
+ res.json(rows.map(t=>({id:t._id,title:t.title||'Past test',mode:t.mode,score:t.score,finished:t.finished,summary:t.summary,
+ results:t.review.results.map((r,i)=>({...r,answered:t.answers?.[i]!==undefined}))})));
+});
+app.get('/api/board',signed,async(_,res)=>{
+ const rows=await progress.aggregate([
+  {$match:{attempted:true}},
+  {$lookup:{from:'questions',localField:'id',foreignField:'_id',as:'q',pipeline:[{$project:{key:1}}]}},{$unwind:'$q'},
+  {$group:{_id:'$user',attempted:{$sum:1},solved:{$sum:{$cond:[{$and:['$solved',{$ne:['$q.key','MTA']},{$ifNull:['$q.key',false]}]},1,0]}}}},
   {$lookup:{from:'users',localField:'_id',foreignField:'_id',as:'account'}},{$unwind:'$account'},
-  {$match:{'account.disabled':{$ne:true},'account.role':'student'}},{$sort:{score:-1,date:1}},{$limit:100},
-  {$project:{_id:0,name:'$account.name',score:1,tests:1}}
+  {$match:{'account.disabled':{$ne:true},'account.role':'student'}},{$sort:{solved:-1,attempted:-1,'account.name':1}},{$limit:100},
+  {$project:{_id:0,name:'$account.name',solved:1,attempted:1}}
  ]).toArray();res.json(rows);
 });
 app.use('/api/admin',signed,(req,res,next)=>{if(req.user.role!=='admin')fail(403,'Administrator access required.');next()});
@@ -227,10 +300,10 @@ app.use((err,req,res,next)=>{
  res.status(status).json({error:err.code===11000?'That name is unavailable.':err.codeHttp?err.message:'Unable to process the request.'});
 });
 try{
- await init();
+ await init();await migrate();
  app.listen(Number(PORT),'0.0.0.0',()=>console.log('GATE API ready'));
 }catch (error) {
     console.error("Startup failed:", error.name);
-    console.error("Error message:", error.message);
+    console.error('Check database access, seed files and administrator configuration.');
     process.exit(1);
 }

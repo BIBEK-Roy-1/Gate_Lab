@@ -11,7 +11,7 @@ const uri=process.env.TEST_MONGODB_URI;
 if(!uri?.startsWith('mongodb://127.0.0.1:'))throw Error('Use a local TEST_MONGODB_URI.');
 const name='test_'+randomUUID().replaceAll('-',''),client=new MongoClient(uri),db=client.db(name);
 const secret=()=>randomBytes(24).toString('hex');
-const admin=secret(),password=secret(),token=secret();
+const admin=secret(),password=secret().slice(0,6),token=secret();
 const server=spawn(process.execPath,['server.js'],{env:{...process.env,GATE_PROXY_SECRET:token,MONGODB_URI:uri,MONGODB_DB:name,ADMIN_USERNAME:'owner',ADMIN_PASSWORD:admin,PORT:'38919'},stdio:['ignore','pipe','inherit']});
 let cookie='';
 async function api(path,data,status=200,access=token){
@@ -31,7 +31,13 @@ try{
  await api('finish',{answers:{}},401);
  await api('session',null,401);
  await api('admin/users',null,401);
+ await api('signup',{name:'short',password:'12345'},400);
  const student=await api('signup',{name:'learner',password,role:'admin'});assert(!student.admin);
+ const layout={theme:'Dark',view:'List',space:'Compact',accent:'Forest',size:'Large',order:['topic','mock','year','progress','tools'],hidden:['tools']};
+ await api('layout',{...layout,order:['topic']},400);
+ await api('layout',{...layout,theme:'bad'},400);
+ await api('layout',layout);
+ assert.deepEqual((await api('boot')).layout,layout);
  const session=await db.collection('sessions').findOne({});assert(!session.expires);
  boot=await api('boot');assert.equal(boot.questions.length,1999);
  assert(boot.questions.every(q=>!('key' in q)&&!('explanation' in q)));
@@ -48,10 +54,26 @@ try{
  const result=await api('finish',{id:test.id,answers,score:900});
  assert.equal(result.score,10);
  assert.equal((await api('finish',{id:test.id,answers:{}})).score,10);
- assert.deepEqual(await api('board'),[{name:'learner',score:10,tests:1}]);
+ const count=new Set([...test.ids,'2025-1-1']).size;
+ for(const mode of [1,2,3]){
+  const {id}=await api('start',{ids:['2025-1-1'],mode});
+  const draft={id,answers:{0:'A'},visited:{0:true},flags:{0:true},index:0,revision:0};
+  await api('draft',draft);
+  await api('login',{name:'learner',password});
+  const remote=(await api('boot')).draft;
+  assert.equal(remote.answers[0],'A');assert(remote.flags[0]);
+  await api('draft',draft,409);
+  await api('finish',{...draft,revision:remote.revision});
+ }
+ assert.equal((await api('history')).length,4);
+ await api('practice',{id:'2025-1-1',answer:'B'});
+ assert.deepEqual(await api('board'),[{name:'learner',solved:count,attempted:count}]);
+ assert.equal((await api('boot')).solved.length,count);
  const expired=await api('start',{ids:['2025-1-1'],mode:0});
  await db.collection('tests').updateOne({_id:expired.id},{$set:{deadline:0}});
- assert.equal((await api('finish',{id:expired.id,answers:{}})).ranked,false);
+ const first=seed.questions.find(q=>q.id===expired.ids[0]);
+ await api('draft',{id:expired.id,revision:0,index:0,answers:{},flags:{},visited:{}},409);
+ assert.equal((await api('finish',{id:expired.id,answers:{0:first.key.split(' | ')[0].split(' to ')[0]}})).score,0);
  await api('logout',{});await api('session',null,401);await api('login',{name:'owner',password},401);
  await api('login',{name:'owner',password:admin});
  const [user]=await api('admin/users');assert(!user.hash&&!user.salt);
